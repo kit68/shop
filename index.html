@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="ru">
 <head>
-<link rel="apple-touch-icon" href="shop.png">  
-<link rel="icon" type="image/png" sizes="192x192" href="shop.png">
-<link rel="manifest" href="manifest.json">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GoToShop</title>
+<title>Магазин</title>
+<link rel="apple-touch-icon" href="shop.png">
+<link rel="icon" type="image/png" sizes="192x192" href="shop.png">
+<link rel="manifest" href="manifest.json">
 <style>
 :root{--bg:#eef3ee;--card:#fff;--ink:#17231c;--mute:#66746b;--go:#1f6f43;--no:#b3261e;color-scheme:light dark}
 @media(prefers-color-scheme:dark){:root{--bg:#101a14;--card:#1b281f;--ink:#eef5ef;--mute:#98a89d;--go:#2e8b57;--no:#c9453c}}
@@ -31,6 +31,8 @@ dialog{width:min(94vw,500px);border:0;border-radius:16px;padding:14px;background
 dialog::backdrop{background:#0008}
 .btns{display:flex;gap:8px;margin-top:10px}
 .btns button{flex:1}
+main:has(.clear){padding-bottom:100px}
+.clear{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(10px + env(safe-area-inset-bottom));width:min(94%,580px);box-shadow:0 0 0 12px var(--bg)}
 </style>
 </head>
 <body>
@@ -42,7 +44,7 @@ const OWNER=location.hostname.split('.')[0], REPO='shop-data';
 const $=s=>document.querySelector(s), main=$('main'), dlg=$('dialog');
 const load=(k,d)=>JSON.parse(localStorage.getItem('shop_'+k))??d;
 const save=(k,v)=>localStorage.setItem('shop_'+k,JSON.stringify(v));
-let token=load('token',''), myPv=load('pv',0), data=load('data',{pv:0,items:{}}), busy=false;
+let token=load('token',''), myPv=load('pv',0), data=load('data',{pv:0,items:{}}), busy=false, hid=load('hid',{});
 
 function el(tag,props={},...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
 const btn=(text,fn,cls='')=>el('button',{type:'button',textContent:text,className:cls,onclick:fn});
@@ -112,15 +114,15 @@ function change(id,patch){
 }
 const all=()=>Object.entries(data.items).filter(([,x])=>!x.del);
 const norm=s=>s.trim().toLowerCase().replaceAll('ё','е');
-const restore=id=>change(id,{done:false,hidden:false});
+const restore=id=>change(id,{done:false});
 function render(){
   if($('header').hidden)return;
-  const list=all().filter(([,x])=>!x.hidden).sort(([,a],[,b])=>a.done-b.done||a.name.localeCompare(b.name,'ru'));
+  const list=all().filter(([id,x])=>!(x.done&&hid[id]===x.done)).sort(([,a],[,b])=>!!a.done-!!b.done||a.name.localeCompare(b.name,'ru'));
   main.replaceChildren(...list.map(([id,x])=>el('div',{className:x.done?'row done':'row'},
-    btn(x.done?'✓':'',()=>x.done?ask(`Восстановить «${x.name}»?`,()=>restore(id)):change(id,{done:true}),'box'),
+    btn(x.done?'✓':'',()=>x.done?ask(`Восстановить «${x.name}»?`,()=>restore(id)):change(id,{done:Date.now()}),'box'),
     el('button',{className:'name',onclick:()=>x.done?ask(`Удалить «${x.name}»?`,()=>change(id,{del:true})):edit(id)},x.name,el('small',{textContent:x.qty||''})))));
   if(!list.length)main.append(el('p',{textContent:'Список пуст. Нажмите «Добавить».'}));
-  if(list.some(([,x])=>x.done))main.append(btn('Убрать купленное из вида',()=>ask('Убрать все купленные?',()=>list.forEach(([id,x])=>x.done&&change(id,{hidden:true})))));
+  if(list.some(([,x])=>x.done))main.append(btn('Убрать купленное',()=>ask('Убрать купленное на этом телефоне?',()=>{list.forEach(([id,x])=>{if(x.done)hid[id]=x.done});save('hid',hid);render()}),'clear'));
 }
 function edit(id){
   const x=data.items[id],n=input('Продукт',x.name),q=input('Количество',x.qty);
@@ -136,13 +138,13 @@ function add(){
     const same=all().find(([,x])=>norm(x.name)==norm(name));
     dlg.close();
     if(!same)change(crypto.randomUUID(),{name,qty:q.value.trim(),done:false});
-    else if(same[1].done||same[1].hidden)change(same[0],{done:false,hidden:false,qty:q.value.trim()});
+    else if(same[1].done)change(same[0],{done:false,qty:q.value.trim()});
     else ask(`«${same[1].name}» уже в списке. Открыть?`,()=>edit(same[0]));
   };
   n.oninput=()=>{
     const s=norm(n.value);
     found.replaceChildren(...(s?all().filter(([,x])=>norm(x.name).includes(s)):[]).slice(0,8).map(([id,x])=>
-      el('div',{className:x.done?'row done':'row'},btn(x.name+(x.done||x.hidden?' · вернуть':' · уже в списке'),()=>{dlg.close();x.done||x.hidden?restore(id):edit(id)},'name'))));
+      el('div',{className:x.done?'row done':'row'},btn(x.name+(x.done?' · вернуть':' · уже в списке'),()=>{dlg.close();x.done?restore(id):edit(id)},'name'))));
   };
   n.onkeydown=q.onkeydown=e=>{if(e.key=='Enter')ok()};
   open(n,q,el('div',{className:'btns'},btn('ОК',ok,'go'),btn('Отмена',()=>dlg.close())),found);
