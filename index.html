@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Магазин</title>
+<style>
+:root{--bg:#eef3ee;--card:#fff;--ink:#17231c;--mute:#66746b;--go:#1f6f43;--no:#b3261e;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#101a14;--card:#1b281f;--ink:#eef5ef;--mute:#98a89d;--go:#2e8b57;--no:#c9453c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:20px/1.35 system-ui,sans-serif}
+main,header{max-width:600px;margin:auto;padding:10px}
+header{position:sticky;top:0;background:var(--bg);display:flex;flex-wrap:wrap;gap:8px}
+button,input{font:inherit;border-radius:12px;min-height:58px;border:2px solid transparent;padding:8px 14px}
+input{width:100%;background:var(--card);color:var(--ink);border-color:var(--mute);margin:6px 0}
+button{background:var(--card);color:var(--ink);cursor:pointer}
+.go{background:var(--go);color:#fff;font-weight:600}
+.no{background:var(--no);color:#fff}
+#add{flex:1}
+#st{width:100%;font-size:15px;color:var(--mute)}
+.row{display:flex;gap:6px;margin-bottom:8px}
+.row button{text-align:left;overflow-wrap:anywhere}
+.row .box{width:62px;flex:none;text-align:center;font-size:30px;padding:0}
+.row .name{flex:1;min-width:0}
+.done .name{text-decoration:line-through;color:var(--mute)}
+small{color:var(--mute);margin-left:8px}
+dialog{width:min(94vw,500px);border:0;border-radius:16px;padding:14px;background:var(--bg);color:var(--ink);margin-top:3vh;max-height:80dvh}
+dialog::backdrop{background:#0008}
+.btns{display:flex;gap:8px;margin-top:10px}
+.btns button{flex:1}
+</style>
+</head>
+<body>
+<header hidden><button id="add" class="go">＋ Добавить</button><button id="gear" aria-label="Настройки">⚙</button><div id="st" role="status"></div></header>
+<main></main>
+<dialog></dialog>
+<script>
+const OWNER=location.hostname.split('.')[0], REPO='shop-data';
+const $=s=>document.querySelector(s), main=$('main'), dlg=$('dialog');
+const load=(k,d)=>JSON.parse(localStorage.getItem('shop_'+k))??d;
+const save=(k,v)=>localStorage.setItem('shop_'+k,JSON.stringify(v));
+let token=load('token',''), myPv=load('pv',0), data=load('data',{pv:0,items:{}}), busy=false;
+
+function el(tag,props={},...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+const btn=(text,fn,cls='')=>el('button',{type:'button',textContent:text,className:cls,onclick:fn});
+const input=(placeholder,value='',type='text')=>el('input',{placeholder,value,type,autocomplete:'off'});
+const open=(...kids)=>{dlg.replaceChildren(...kids);if(!dlg.open)dlg.showModal()};
+const ask=(q,yes)=>open(el('p',{textContent:q}),el('div',{className:'btns'},btn('Да',()=>{dlg.close();yes()},'go'),btn('Нет',()=>dlg.close())));
+
+// GitHub
+async function gh(file,body,auth=token){
+  const r=await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/contents/${file}`,{
+    method:body?'PUT':'GET',cache:'no-store',
+    headers:{Accept:'application/vnd.github+json',...(auth&&{Authorization:'Bearer '+auth})},
+    body:body&&JSON.stringify(body)});
+  if(r.status==404&&!body)return{data:null};
+  if(!r.ok)throw Object.assign(Error('GitHub '+r.status),{status:r.status});
+  const j=await r.json();
+  if(body)return j;
+  const bytes=Uint8Array.from(atob(j.content.replace(/\n/g,'')),c=>c.charCodeAt(0));
+  return{sha:j.sha,data:JSON.parse(new TextDecoder().decode(bytes))};
+}
+const b64=bytes=>btoa(Array.from(bytes,b=>String.fromCharCode(b)).join(''));
+const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const put=(file,obj,sha,auth)=>gh(file,{message:'update '+file,sha,content:b64(new TextEncoder().encode(JSON.stringify(obj)))},auth);
+
+// Шифрование токена паролем
+async function keyFrom(pass,salt){
+  const raw=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},raw,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function lockToken(tok,pass){
+  const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+  const c=await crypto.subtle.encrypt({name:'AES-GCM',iv},await keyFrom(pass,salt),new TextEncoder().encode(tok));
+  return{pv:Date.now(),salt:b64(salt),iv:b64(iv),token:b64(new Uint8Array(c))};
+}
+async function unlockToken(k,pass){
+  const p=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(k.iv)},await keyFrom(pass,unb64(k.salt)),unb64(k.token));
+  return new TextDecoder().decode(p);
+}
+
+// Синхронизация: по каждому продукту побеждает последнее изменение
+function merge(a,b){
+  const items={...a.items};
+  for(const [id,x] of Object.entries(b.items))if(!items[id]||x.t>items[id].t)items[id]=x;
+  return{pv:Math.max(a.pv,b.pv),items};
+}
+const stamp=d=>d.pv+'|'+Object.entries(d.items).map(([i,x])=>i+x.t).sort();
+async function sync(){
+  if(!token||busy)return;
+  busy=true;
+  try{
+    const r=await gh('list.json'), remote=r.data||{pv:0,items:{}};
+    if(remote.pv>myPv)return login('Пароль изменён. Введите новый.');
+    const merged=merge(remote,data);
+    if(!r.data||stamp(merged)!=stamp(remote))await put('list.json',merged,r.sha);
+    data=merge(data,merged);save('data',data);render();
+    $('#st').textContent='✓ Синхронизировано';
+  }catch(e){
+    if(e.status==401)return login('Доступ устарел. Введите пароль ещё раз.');
+    $('#st').textContent=e.status?'Не удалось сохранить, повторю ('+e.message+')':'Нет связи. Отметки сохранены в телефоне';
+  }finally{busy=false}
+}
+
+// Список
+function change(id,patch){
+  data.items[id]={...data.items[id],...patch,t:Math.max(Date.now(),(data.items[id]?.t||0)+1)};
+  save('data',data);render();sync();
+}
+const all=()=>Object.entries(data.items).filter(([,x])=>!x.del);
+const norm=s=>s.trim().toLowerCase().replaceAll('ё','е');
+const restore=id=>change(id,{done:false,hidden:false});
+function render(){
+  if($('header').hidden)return;
+  const list=all().filter(([,x])=>!x.hidden).sort(([,a],[,b])=>a.done-b.done||a.name.localeCompare(b.name,'ru'));
+  main.replaceChildren(...list.map(([id,x])=>el('div',{className:x.done?'row done':'row'},
+    btn(x.done?'✓':'',()=>x.done?ask(`Восстановить «${x.name}»?`,()=>restore(id)):change(id,{done:true}),'box'),
+    el('button',{className:'name',onclick:()=>x.done?ask(`Удалить «${x.name}»?`,()=>change(id,{del:true})):edit(id)},x.name,el('small',{textContent:x.qty||''})))));
+  if(!list.length)main.append(el('p',{textContent:'Список пуст. Нажмите «Добавить».'}));
+  if(list.some(([,x])=>x.done))main.append(btn('Убрать купленное из вида',()=>ask('Убрать все купленные?',()=>list.forEach(([id,x])=>x.done&&change(id,{hidden:true})))));
+}
+function edit(id){
+  const x=data.items[id],n=input('Продукт',x.name),q=input('Количество',x.qty);
+  open(n,q,el('div',{className:'btns'},
+    btn('Сохранить',()=>{if(n.value.trim()){dlg.close();change(id,{name:n.value.trim(),qty:q.value.trim()})}},'go'),
+    btn('Удалить',()=>{dlg.close();change(id,{del:true})},'no')),
+    el('div',{className:'btns'},btn('Отмена',()=>dlg.close())));
+}
+function add(){
+  const n=input('Название продукта'),q=input('Количество (не обязательно)'),found=el('div');
+  const ok=()=>{
+    const name=n.value.trim();if(!name)return n.focus();
+    const same=all().find(([,x])=>norm(x.name)==norm(name));
+    dlg.close();
+    if(!same)change(crypto.randomUUID(),{name,qty:q.value.trim(),done:false});
+    else if(same[1].done||same[1].hidden)change(same[0],{done:false,hidden:false,qty:q.value.trim()});
+    else ask(`«${same[1].name}» уже в списке. Открыть?`,()=>edit(same[0]));
+  };
+  n.oninput=()=>{
+    const s=norm(n.value);
+    found.replaceChildren(...(s?all().filter(([,x])=>norm(x.name).includes(s)):[]).slice(0,8).map(([id,x])=>
+      el('div',{className:x.done?'row done':'row'},btn(x.name+(x.done||x.hidden?' · вернуть':' · уже в списке'),()=>{dlg.close();x.done||x.hidden?restore(id):edit(id)},'name'))));
+  };
+  n.onkeydown=q.onkeydown=e=>{if(e.key=='Enter')ok()};
+  open(n,q,el('div',{className:'btns'},btn('ОК',ok,'go'),btn('Отмена',()=>dlg.close())),found);
+  n.focus();
+}
+
+// Вход и настройки
+function form(title,fields,label,action,...extra){
+  const msg=el('p',{role:'status'});
+  const go=btn(label,async()=>{
+    go.disabled=true;msg.textContent='Подождите…';
+    try{await action(...fields.map(f=>f.value.trim()))}
+    catch(e){msg.textContent=e.status?'GitHub отклонил запрос ('+e.status+'). Проверьте токен и репозиторий.':e.name=='OperationError'?'Неверный пароль.':e.message}
+    go.disabled=false;
+  },'go');
+  return[el('h2',{textContent:title}),...fields,el('div',{className:'btns'},go,...extra),msg];
+}
+function enter(tok,pv){token=tok;myPv=pv;save('token',tok);save('pv',pv);start()}
+function login(note='Введите семейный пароль'){
+  token='';save('token','');dlg.close();$('header').hidden=true;
+  main.replaceChildren(...form(note,[input('Пароль','','password')],'Войти',async pass=>{
+    const k=(await gh('key.json',null,'')).data;
+    if(!k)throw Error('Приложение ещё не настроено.');
+    enter(await unlockToken(k,pass),k.pv);
+  }),btn('Первая настройка / новый токен',setup));
+}
+function newPass(a,b){if(a.length<10)throw Error('Нужно не меньше 10 символов.');if(a!=b)throw Error('Пароли не совпадают.');return a}
+function setup(){
+  dlg.close();$('header').hidden=true;
+  main.replaceChildren(...form('Настройка',[input('Токен GitHub','','password'),input('Семейный пароль','','password'),input('Пароль ещё раз','','password')],'Сохранить',async(tok,a,b)=>{
+    newPass(a,b);
+    const old=await gh('key.json',null,tok),k=await lockToken(tok,a);
+    await put('key.json',k,old.sha,tok);
+    data.pv=k.pv;save('data',data);enter(tok,k.pv);
+  },btn('Отмена',()=>token?start():login())));
+}
+function settings(){
+  open(...form('Изменить пароль',[input('Старый пароль','','password'),input('Новый пароль','','password'),input('Новый ещё раз','','password')],'Изменить',async(old,a,b)=>{
+    newPass(a,b);
+    const r=await gh('key.json'),k=await lockToken(await unlockToken(r.data,old),a);
+    await put('key.json',k,r.sha);
+    data.pv=myPv=k.pv;save('pv',myPv);save('data',data);dlg.close();sync();
+  },btn('Закрыть',()=>dlg.close())),btn('Заменить токен',setup));
+}
+function start(){$('header').hidden=false;render();sync()}
+$('#add').onclick=add;$('#gear').onclick=settings;
+setInterval(()=>document.hidden||sync(),12000);
+addEventListener('online',sync);
+document.addEventListener('visibilitychange',()=>document.hidden||sync());
+navigator.serviceWorker?.register('sw.js');
+token?start():login();
+</script>
+</body>
+</html>
